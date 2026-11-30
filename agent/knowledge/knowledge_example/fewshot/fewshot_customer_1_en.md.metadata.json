@@ -1,0 +1,11 @@
+{
+  "metadataAttributes": {
+    "business_system": "fleetview",
+    "knowledge_type": "fewshot",
+    "domain": "customer",
+    "example_number": "1",
+    "complexity": "simple",
+    "tables_used": "dwd_customer_user_detail_si",
+    "language": "en"
+  }
+}

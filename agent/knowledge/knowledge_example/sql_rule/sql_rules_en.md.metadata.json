@@ -1,0 +1,12 @@
+{
+  "metadataAttributes": {
+    "business_system": "fleetview",
+    "knowledge_type": "sql_rule",
+    "domain": "all",
+    "language": "en",
+    "database": "StarRocks",
+    "schema": "fwh_bigdata",
+    "version": "1.0",
+    "last_updated": "2026-10-13"
+  }
+}

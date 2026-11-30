@@ -1,0 +1,12 @@
+{
+  "metadataAttributes": {
+    "business_system": "fleetview",
+    "knowledge_type": "schema",
+    "domain": "customer",
+    "table_name": "dwd_customer_activity_join_detail_si",
+    "table_name_cn": "活动参与明细表",
+    "data_layer": "dwd",
+    "storage_type": "starrocks",
+    "language": "cn"
+  }
+}
