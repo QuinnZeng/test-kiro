@@ -118,6 +118,14 @@ Use this skill when users:
    - Create dimension query utilities for query tables
    - Handle mixed scenarios properly
 
+   **Step 3.4: Multi-CDC wide table (多张 CDC 表拼宽表)**
+
+   如果 SQL 是 **主表 + 多张属性表按同一个 key（如 `gateway_id`）一对一拼宽表**，且都来自同一个 ODS CDC Topic（Header `source_name` 区分），使用 **Strategy 4：KeyedState JOIN**：
+   - 主表/属性表 `keyBy(extractKey)` 后进入有状态算子，每张属性表一个 `MapState`，**查找只查 State**
+   - 不带该 key 的维表（公司、国家、型号配置等）**不能放进 keyBy 流**，必须走广播或定时刷新
+   - 一对多关系（GROUP_CONCAT / COUNT）按 key 回查重算，不缓存启动快照
+   - 冷启动按 Step 3.5 设计
+
 **📖 Reference**: Load `references/join_optimization.md` for detailed strategy selection guidance.
 
 ---
@@ -184,6 +192,31 @@ app/dwd/order_detail/
 app/func/
 └── OrderAmountAggregateFunction.java     # Aggregate function
 ```
+
+---
+
+### Step 3.5: Design Cold Start (冷启动设计) ⚠️ 必做
+
+**📖 Reference**: `references/cold_start.md`（必须加载）
+
+只要生成的算子带 **State 或本地缓存**，就必须先回答 `cold_start.md` 的 Step 0 清单，再按决策表选方案：
+
+| 需要冷启动的数据 | 方案 |
+|---|---|
+| 只读查找的维表 | **A**：open() 带重试加载本地缓存 + 定时刷新/广播 |
+| 按 key 分区的 State（属性表、Top1 去重、按 key 累积） | **B**：快照懒播种，一次性消费（`seededState` + `initRows.remove(key)`） |
+| 一对多聚合 | **C**：按 key 回查重算，不缓存启动快照 |
+| 兜底 | **D**：定时 resync 源，连同 State 一起修正 |
+
+必须遵守的规则：
+- **R1** 维表 CDC 不能经过 keyBy（否则只更新一个 subtask）
+- **R2** 加载失败分级：影响正确性的快照 → 重试后 fail-fast；普通维表 → 重试后空缓存 + ERROR + 指标
+- **R3** 所有有状态算子和 Source 设置 `.uid()`
+- **R4** keyed 快照按 subtask 过滤，只存需要的字段
+- ❌ 禁止“State miss → 回落到启动快照”的查找方式（删除后旧值会复活）
+
+推荐参考实现：`app/vpp_program_device/`（`DwdProgramDeviceTop1Filter` / `ProgramDeviceDimBroadcastSource` / `ProgramDeviceResyncSource`）。
+反例：`app/fleetview_dwd_device/func/ChatbiDeviceRouterFunction.java`（问题清单见 `cold_start.md` 反例表）。
 
 ---
 
@@ -287,6 +320,7 @@ Load these reference files as needed:
 | `references/flink_starrocks_integration.md` | Integration patterns, JOIN strategies, logging best practices |
 | `references/flink_starrocks_type_mapping.md` | Flink to StarRocks type mapping reference |
 | `references/join_optimization.md` | JOIN strategy selection and optimization |
+| `references/cold_start.md` | 冷启动设计：决策表、R1~R4 规则、懒播种/重试加载/resync 模板、反例表 |
 
 ---
 
@@ -312,6 +346,7 @@ Contains 4 detailed examples:
 6. ✅ **Follow the layered architecture** for proper code organization
 7. ✅ **Prioritize code reusability** by using封装好的 utilities
 8. ⚠️ **CRITICAL for Code Organization**: Separate ProcessFunction and AggregateFunction into dedicated classes. Complex business logic in Map/Filter should also be separated. Simple transformations can remain inline.
+9. ⚠️ **CRITICAL for Cold Start**: 带 State / 本地缓存的算子必须按 `references/cold_start.md` 设计冷启动：keyed State 用懒播种（快照一次性消费，查找只查 State），维表 CDC 不走 keyBy，加载失败分级处理，有状态算子必须设 `.uid()`。
 
 ---
 
@@ -324,6 +359,7 @@ Contains 4 detailed examples:
 | < 10K records | Broadcast Stream | `keyBy().setParallelism(1).broadcast()` |
 | 10K-100K records | Dimension Query + Cache | Cache size: 10K-100K, TTL: 5-10 min |
 | > 100K records | Dimension Query (no cache) | Async query for high QPS |
+| 多张 CDC 表同 key 拼宽表 | KeyedState JOIN (Strategy 4) | 冷启动懒播种 `seedIfNeeded` → 查找只查 State |
 
 ### Code Organization
 

@@ -468,6 +468,7 @@ Before deploying:
 | `SKILL.md` | Complete workflow |
 | `CONSTRAINTS.md` | Limitations and constraints |
 | `references/join_optimization.md` | JOIN strategy details |
+| `references/cold_start.md` | 冷启动设计（带 State / 本地缓存的算子必读） |
 | `references/flink_starrocks_integration.md` | Integration patterns |
 | `examples/example_usage.md` | Detailed examples |
 

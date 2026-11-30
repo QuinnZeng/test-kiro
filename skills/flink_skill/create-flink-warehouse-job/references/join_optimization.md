@@ -19,6 +19,7 @@ This document provides guidance on choosing and implementing optimal JOIN strate
 | 100K - 500K records | Low (< 1 update/min) | Periodic refresh OK | **Local Cache + Broadcast Trigger** |
 | > 100K records | High (> 1 update/min) | Any | Dimension Query |
 | > 500K records | Any | Any | Dimension Query |
+| 多张 CDC 表同 key 拼宽表（主表+属性表） | Any (CDC) | Real-time | **KeyedState JOIN (Strategy 4) + 懒播种冷启动** |
 
 ---
 
@@ -587,6 +588,8 @@ result.put(key, dim);
 
 #### 2. Cold Start with Retry (冷启动带重试)
 
+> 失败处理口径、uid、按 subtask 过滤等通用规则见 `references/cold_start.md`（方案 A + R1~R4）。
+
 ```java
 for (int attempt = 1; attempt <= COLD_START_MAX_RETRIES; attempt++) {
     try {
@@ -636,6 +639,80 @@ gatewayLocalCache.putAll(newGatewayData);
 
 ---
 
+## Strategy 4: Multi-CDC-Stream KeyedState JOIN (多表 CDC 状态 JOIN 拼宽表)
+
+> ⚠️ 本策略的冷启动**必须**按 `references/cold_start.md` 实现（方案 B 懒播种 + R1 维表广播），不要回落到“永久快照兜底”。
+
+### When to Use
+
+✅ **Suitable for**:
+- 多张源表来自**同一个 ODS CDC Topic**（Header `source_name` 区分），按同一个关联键（如 `gateway_id`）一对一拼宽表
+- 主表或任一属性表变化都要触发宽表重新输出（全 CDC：I/U/D）
+
+❌ **Not suitable for**:
+- 右表是不随 key 分区的维表（公司、国家、型号配置等）→ 这类表用 Strategy 3 或广播流，**不能放进 keyBy 流**（cold_start.md R1）
+- 一对多关系 → 用 cold_start.md 方案 C
+
+### Architecture
+
+```
+ODS Kafka (Header 过滤)
+   ├─ 维表 CDC (t_company / 国家 / 型号…) ──► broadcast ───────────────┐
+   │                                                                   ▼
+   └─ 主表 + 属性表 CDC ──► union(resync) ──► keyBy(gateway_id) ──► KeyedBroadcastProcessFunction
+                                                                       ├─ open(): 维表缓存加载(方案A) + 属性表快照加载(方案B)
+                                                                       ├─ processElement:
+                                                                       │    seedIfNeeded(key)  ← 主表+各属性表一次性播种
+                                                                       │    更新对应 MapState → 只查 State 做 JOIN → 输出
+                                                                       └─ processBroadcastElement: 更新维表缓存
+   ▼
+side outputs (每张 DWD 表一个 OutputTag) → StarRocks(__op) + Kafka(Header)
+```
+
+### Implementation Skeleton
+
+```java
+// Job
+BroadcastStream<String> dimCdc = odsStream
+        .filter(t -> DIM_TABLES.contains(t.f0))
+        .map(t -> t.f0 + "\u0001" + t.f1)
+        .broadcast(DIM_STATE_DESC);
+
+SingleOutputStreamOperator<String> routed = odsStream
+        .filter(t -> FACT_TABLES.contains(t.f0))   // 只有带 gateway_id 的主表/属性表
+        .keyBy(DwdXxxJob::extractGatewayId)
+        .connect(dimCdc)
+        .process(new XxxWideTableFunction(envConfig))
+        .name("Route-Xxx").uid("route-xxx");       // R3
+
+// Function：查找只查 State
+private JSONObject lookup(MapState<String, JSONObject> state, String key) throws Exception {
+    return state.get(key);                          // ❌ 不要 miss 后回落到快照
+}
+
+private void processPropertyTable(Context ctx, String op, JSONObject data, MapState<String, JSONObject> state) throws Exception {
+    seedIfNeeded(ctx);                               // 先播种（主表 + 所有属性表）
+    String key = data.getString("gateway_id");
+    if ("d".equals(op)) state.remove(key); else state.put(key, data);
+    JSONObject main = mainTableState.get(key);
+    if (main != null) ctx.output(TAG_WIDE, buildOutputMessage("u", doJoin(key, main), null));
+}
+```
+
+`seedIfNeeded`、加载重试、resync 的完整模板见 `references/cold_start.md`。
+
+### Comparison with Strategy 3
+
+| Aspect | Strategy 3: Local Cache + Broadcast Trigger | Strategy 4: KeyedState JOIN |
+|--------|--------------------------------------------|----------------------------|
+| 右表更新 | 定时全量刷新 | CDC 实时增量写 State |
+| 冷启动 | open() 加载本地缓存（方案 A） | 快照懒播种进 State（方案 B） |
+| 数据位置 | JVM Heap | Flink State |
+| 触发输出 | 只有事实流触发 | 主表、属性表任一变化都触发 |
+| 典型场景 | 事实流 JOIN 慢变维 | 多张 CDC 表拼宽表 |
+
+---
+
 ## Performance Comparison
 
 ### Latency
@@ -666,5 +743,6 @@ Before implementing JOIN, ask:
 - [ ] What is the latency requirement? (μs, ms, seconds)
 - [ ] Do you need real-time dimension data? (yes, no)
 - [ ] Can you tolerate periodic refresh delay? (yes, no) → If yes, consider **Local Cache + Broadcast**
+- [ ] 是否多张 CDC 表按同一个 key 拼宽表、且作业可能无 checkpoint 启动？ → If yes, use **Strategy 4**，冷启动按 `cold_start.md` 方案 B
 
 Based on answers, choose the appropriate strategy from the decision matrix above.
